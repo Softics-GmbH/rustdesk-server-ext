@@ -67,6 +67,10 @@ reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocki
 openssl = { version = "0.10", features = ["vendored"] }
 
 [build-dependencies]
+# Softics: hbb_common ist auch Build-Dependency (build.rs) und wird dafuer fuer den Host
+# gebaut; im Cross-Container fehlt OpenSSL auch dort. Zielspezifische Build-Dependencies
+# greifen fuer den Host nicht, deshalb hier ohne cfg (braucht perl und make auf dem Host).
+openssl = { version = "0.10", features = ["vendored"] }
 hbb_common = { path = "libs/hbb_common" }
 
 [workspace]
