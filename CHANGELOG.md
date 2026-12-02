@@ -49,6 +49,28 @@ tags — this file only documents Softics-GmbH-specific additions.
   - Crate version is now `1.1.16`.
 - `libs/hbb_common` stays on `d6b1497` (newer than upstream's `83419b6`,
   required for the WebSocket support inherited from lejianwen).
+- **Upstream merge: `rustdesk/rustdesk-server` master `680b603`**
+  (2026-11-28, crate version `1.1.17`, not yet tagged upstream). Relevant
+  upstream changes now included:
+  - More UDP reflection/amplification hardening: UDP `PunchHoleSent` and
+    `LocalAddr` are no longer handled by hbbs.
+  - Message size limits on hbbs and hbbr (`MAX_MESSAGE_KB`, default 64 KiB on
+    hbbs, #747), bounded punch-request log (`MAX_PUNCH_REQUESTS`, #713) and
+    peer ID length limit. The fork's `handle_register_pk()` applies the same
+    ID length limit on its UDP and TCP paths.
+  - Relay UUIDs are validated before forwarding.
+  - Deadlines for the WebSocket upgrade handshake (#722), stalled relay
+    writes (#723) and console replies (#746, #717).
+  - Relay waiter expiration after pair ID reuse (#721), forwarded WebSocket
+    IPs keep the connection port (#725), IPv4 clients match the relay
+    block/black lists in their IPv4 form (#748).
+  - Key file is written with restrictive permissions (#705).
+  - New `-b/--bind` option (`BIND`) to listen on a single interface, and
+    `docs/environment-variables.md`.
+  - protobuf 3.7.2 (#684).
+- `libs/hbb_common` now follows upstream's pin `69cea8d`, which is a
+  descendant of the fork's previous `d6b1497` and therefore still contains
+  the WebSocket support.
 
 ### Removed
 
