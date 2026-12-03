@@ -104,6 +104,14 @@ type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
+// Softics: Clients, die sich ueber TCP/WebSocket registrieren, senden von sich aus keine
+// regelmaessigen Lebenszeichen. Sie beantworten einen leeren Frame des Servers mit einem
+// leeren Frame und geben nach 90s ohne Servernachricht auf. Ohne Heartbeat galt ein
+// WebSocket-Peer nur REG_TIMEOUT (30s) lang als online, wurde dann getrennt und meldete
+// sich erst nach weiteren 60s wieder an.
+const STREAM_HEARTBEAT_MS: u64 = 10_000;
+const STREAM_IDLE_TIMEOUT_MS: u64 = 30_000;
+const STREAM_SEND_TIMEOUT_MS: u64 = 5_000;
 const MAX_RELAY_UUID_LEN: usize = 128;
 
 // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
@@ -610,6 +618,7 @@ impl RendezvousServer {
         addr: SocketAddr,
         key: &str,
         ws: bool,
+        registered: &mut Option<String>,
     ) -> bool {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             // log::debug!("Received TCP message from {}: {:?}", addr, msg_in);
@@ -661,7 +670,7 @@ impl RendezvousServer {
                         rf.socket_addr = AddrMangle::encode(addr).into();
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        allow_err!(self.send_to_peer(msg_out, peer_addr).await);
                     }
                     return true;
                 }
@@ -714,6 +723,7 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    let rk_id = rk.id.clone();
                     let response = self.handle_register_pk(rk, addr, ws).await;
                     match response {
                         Err(err) => {
@@ -736,6 +746,9 @@ impl RendezvousServer {
                                 // for ws, we can only get addr when register_pk
                                 if let Some(sink) = sink.take() {
                                     self.ws_map.lock().await.insert(try_into_v4(addr), sink);
+                                }
+                                if res == register_pk_response::Result::OK {
+                                    *registered = Some(rk_id);
                                 }
                             }
                             return true;
@@ -1182,6 +1195,50 @@ impl RendezvousServer {
         Ok(())
     }
 
+    /// Stellt eine Nachricht einem registrierten Peer zu: ueber dessen WebSocket, falls er
+    /// darueber registriert ist, sonst per UDP. Der Sink bleibt in der Map, damit der Peer
+    /// weitere Anfragen und Heartbeats erhaelt.
+    async fn send_to_peer(&mut self, msg: RendezvousMessage, addr: SocketAddr) -> ResultType<()> {
+        let mut map = self.ws_map.lock().await;
+        if let Some(sink) = map.get_mut(&try_into_v4(addr)) {
+            if timeout(STREAM_SEND_TIMEOUT_MS, sink.send(&msg)).await.is_err() {
+                log::warn!("Timeout sending to websocket peer {}", addr);
+            }
+        } else {
+            drop(map);
+            self.tx.send(Data::Msg(msg.into(), addr))?;
+        }
+        Ok(())
+    }
+
+    /// Sendet dem ueber WebSocket registrierten Peer einen leeren Frame als Heartbeat.
+    /// false, wenn der Sink fehlt oder das Senden scheitert.
+    async fn send_stream_heartbeat(&self, addr: SocketAddr) -> bool {
+        let mut map = self.ws_map.lock().await;
+        match map.get_mut(&try_into_v4(addr)) {
+            Some(Sink::Wss(s)) => matches!(
+                timeout(
+                    STREAM_SEND_TIMEOUT_MS,
+                    s.sink.send(tungstenite::Message::Binary(Bytes::new()))
+                )
+                .await,
+                Ok(Ok(_))
+            ),
+            _ => false,
+        }
+    }
+
+    /// Heartbeat-Antwort eines Stream-Peers: haelt ihn online, solange diese Verbindung
+    /// noch seine aktuelle Registrierung ist.
+    async fn touch_stream_peer(&self, id: &str, addr: SocketAddr) {
+        if let Some(peer) = self.pm.get_in_memory(id).await {
+            let mut w = peer.write().await;
+            if try_into_v4(w.socket_addr) == try_into_v4(addr) {
+                w.last_reg_time = Instant::now();
+            }
+        }
+    }
+
     #[inline]
     async fn handle_tcp_punch_hole_request(
         &mut self,
@@ -1192,12 +1249,7 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
         if let Some(addr) = to_addr {
-            let mut sink = self.ws_map.lock().await.remove(&try_into_v4(addr));
-            if let Some(s) = sink.as_mut() {
-                s.send(&msg).await;
-            } else {
-                self.tx.send(Data::Msg(msg.into(), addr))?;
-            }
+            self.send_to_peer(msg, addr).await?;
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
@@ -1550,12 +1602,42 @@ impl RendezvousServer {
                 sink: a,
                 encrypt: None,
             }));
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
-                        break;
+            let mut registered: Option<String> = None;
+            let mut heartbeat = interval(Duration::from_millis(STREAM_HEARTBEAT_MS));
+            heartbeat.tick().await; // der erste Tick feuert sofort
+            let mut last_recv = Instant::now();
+            loop {
+                tokio::select! {
+                    res = b.next() => {
+                        let Some(Ok(msg)) = res else { break; };
+                        last_recv = Instant::now();
+                        if let tungstenite::Message::Binary(bytes) = msg {
+                            if bytes.is_empty() {
+                                // Heartbeat-Antwort; vor der Registrierung wie bisher ein Abbruch
+                                match registered.as_ref() {
+                                    Some(id) => self.touch_stream_peer(id, addr).await,
+                                    None => break,
+                                }
+                                continue;
+                            }
+                            if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, &mut registered).await {
+                                break;
+                            }
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        if last_recv.elapsed().as_millis() as u64 >= STREAM_IDLE_TIMEOUT_MS {
+                            break;
+                        }
+                        if registered.is_some() && !self.send_stream_heartbeat(addr).await {
+                            break;
+                        }
                     }
                 }
+            }
+            if registered.is_some() {
+                // nur den eigenen Sink entfernen; der Schluessel enthaelt den Verbindungsport
+                self.ws_map.lock().await.remove(&try_into_v4(addr));
             }
         } else {
             let mut framed = Framed::new(stream, BytesCodec::new());
@@ -1579,7 +1661,7 @@ impl RendezvousServer {
                         }
                     }
                 }
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, &mut None).await {
                     break;
                 }
             }

@@ -29,6 +29,15 @@ tags — this file only documents Softics-GmbH-specific additions.
   `ghcr.io/softics-gmbh/rustdesk-server-ext` with `:latest`, `:sha-<short>`,
   and (on tag push) `:<version>` + `:<git-ref>` tags.
 
+### Fixed
+
+- **WebSocket peers stay online** — hbbs now sends an empty heartbeat frame every
+  10 s to peers registered over WebSocket and treats the client's empty reply as a
+  keep-alive. Before, such a peer counted as online for only 30 s after registering,
+  was disconnected, and came back about 60 s later ("Remote desktop is offline" for
+  two thirds of the time). The peer's WebSocket sink now also stays registered after a
+  punch-hole request was delivered, and `RequestRelay` is delivered over it as well.
+
 ### Changed
 
 - **Upstream merge: `rustdesk/rustdesk-server` 1.1.16** (2026-10-27). The fork
