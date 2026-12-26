@@ -29,6 +29,31 @@ tags — this file only documents Softics-GmbH-specific additions.
   `ghcr.io/softics-gmbh/rustdesk-server-ext` with `:latest`, `:sha-<short>`,
   and (on tag push) `:<version>` + `:<git-ref>` tags.
 
+### Security
+
+- **hbbs no longer aborts on a malformed `KeyExchange`.** Wrong key lengths or
+  an invalid box made the handler panic; with `panic = 'abort'` in the release
+  profile a single unauthenticated packet ended the whole process. The
+  connection is now closed with a warning instead.
+- **`RegisterPeer` over TCP/WebSocket is bound to the connection.** A stream
+  connection may only move the address of an ID it has proven by a successful
+  `RegisterPk` (uuid/pk) on that same connection; otherwise nothing changes and
+  the client is asked for `RegisterPk`. Before, anyone sharing or spoofing a
+  peer's IP could pull that peer's punch-hole and relay requests onto their
+  own connection. UDP registration is unchanged.
+- **`X-Real-IP` / `X-Forwarded-For` are only believed from loopback or private
+  peers** on the WebSocket ports of hbbs and hbbr (new
+  `TRUST_FORWARDED_HEADERS`, default `private`; `always` restores the old
+  behaviour).
+- **A WebSocket peer that stops reading no longer stalls delivery for
+  everyone.** The global `ws_map` lock is held only for the lookup, not during
+  the send; a sink that runs into the send timeout is dropped.
+- The symmetric session key is no longer written to the debug log.
+- Merged upstream `rustdesk/rustdesk-server` master up to `691a45e`: relay
+  requests forwarded to the controlled peer no longer carry the controller's
+  token, permission overrides or audit context (`a04cdde`); rustls 0.23.48 and
+  crates.io `reqwest` 0.12 instead of the fork (`691a45e`).
+
 ### Fixed
 
 - **WebSocket peers stay online** — hbbs now sends an empty heartbeat frame every
