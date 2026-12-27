@@ -452,10 +452,85 @@ async fn check_software_update_() -> hbb_common::ResultType<()> {
     Ok(())
 }
 
+/// Softics: Wem die Header `X-Real-IP` / `X-Forwarded-For` am WebSocket-Port geglaubt werden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardedTrust {
+    /// Nur wenn die direkte Gegenstelle Loopback oder eine private Adresse ist (Default).
+    Private,
+    /// Immer (altes Verhalten; nur wenn der Port ausschliesslich vom Proxy erreichbar ist).
+    Always,
+    /// Nie.
+    Never,
+}
+
+pub fn parse_forwarded_trust(value: &str) -> ForwardedTrust {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "always" | "any" => ForwardedTrust::Always,
+        "never" | "none" => ForwardedTrust::Never,
+        _ => ForwardedTrust::Private,
+    }
+}
+
+/// Loopback, RFC1918, Link-Local, fc00::/7 und fe80::/10 (auch als IPv4-mapped IPv6).
+pub fn is_private_or_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback(std::net::IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub fn forwarded_headers_trusted(trust: ForwardedTrust, peer: std::net::IpAddr) -> bool {
+    match trust {
+        ForwardedTrust::Always => true,
+        ForwardedTrust::Never => false,
+        ForwardedTrust::Private => is_private_or_loopback(peer),
+    }
+}
+
+/// Ob die Forwarded-Header einer WebSocket-Verbindung von `peer` uebernommen werden.
+/// Steuerbar ueber `TRUST_FORWARDED_HEADERS` (`private` | `always` | `never`).
+pub fn trust_forwarded_headers(peer: std::net::IpAddr) -> bool {
+    forwarded_headers_trusted(
+        parse_forwarded_trust(&get_arg("TRUST_FORWARDED_HEADERS")),
+        peer,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn forwarded_headers_only_from_private_peers_by_default() {
+        let private = [
+            "127.0.0.1", "10.1.2.3", "172.18.0.5", "192.168.1.1", "169.254.1.1",
+            "::1", "fd00::1", "fe80::1", "::ffff:172.18.0.5",
+        ];
+        let public = [
+            "8.8.8.8", "172.32.0.1", "192.169.0.1", "2001:db8::1", "::ffff:8.8.8.8",
+        ];
+        for ip in private {
+            assert!(is_private_or_loopback(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in public {
+            assert!(!is_private_or_loopback(ip.parse().unwrap()), "{ip}");
+        }
+        let public_ip = "8.8.8.8".parse().unwrap();
+        let private_ip = "172.18.0.5".parse().unwrap();
+        assert_eq!(parse_forwarded_trust(""), ForwardedTrust::Private);
+        assert_eq!(parse_forwarded_trust("bogus"), ForwardedTrust::Private);
+        assert!(!forwarded_headers_trusted(parse_forwarded_trust(""), public_ip));
+        assert!(forwarded_headers_trusted(parse_forwarded_trust(""), private_ip));
+        assert!(forwarded_headers_trusted(parse_forwarded_trust("Always"), public_ip));
+        assert!(!forwarded_headers_trusted(parse_forwarded_trust("never"), private_ip));
+    }
 
     #[test]
     fn argument_names_ignore_case_and_separator() {

@@ -50,6 +50,7 @@ in the inherited process environment.
 | `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
 | `MAX_PUNCH_REQUESTS` 🅴 | *(none)* | `100000` | Number of punch-request records kept in memory for the `punch-requests` [console](#runtime-console) command; the oldest is dropped when full. `0` disables recording. |
 | `MAX_MESSAGE_KB` 🅴 | *(none)* | `64` | Largest message, in KiB, that `hbbs` accepts on its TCP and WebSocket listeners; a connection that sends a bigger one is dropped. Capped at `65536`. The default fits an online-status query for about 5000 standard 9–10 digit IDs, fewer with long custom IDs; a client whose query is too big shows no online status. |
+| `TRUST_FORWARDED_HEADERS` 🅴 | *(none)* | `private` | **Softics fork.** Whose `X-Real-IP` / `X-Forwarded-For` headers the WebSocket listeners of `hbbs` and `hbbr` believe. `private`: only when the connecting address is loopback or private (RFC 1918, `fc00::/7`, link-local), i.e. a reverse proxy on the same host or Docker network. `always`: from anyone (previous behaviour; only safe when nothing but the proxy can reach the port). `never`: ignore the headers. |
 
 🅴 = set through the inherited process environment.
 

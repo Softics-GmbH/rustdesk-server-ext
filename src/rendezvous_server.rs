@@ -135,6 +135,17 @@ fn validate_relay_response(uuid: &str, relay_server: &str) -> Result<(), &'stati
     validate_relay_uuid(uuid)
 }
 
+fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRelay {
+    RequestRelay {
+        socket_addr: AddrMangle::encode(addr).into(),
+        token: Default::default(),
+        // The peer expects permission overrides and audit context to come from the server.
+        control_permissions: MessageField::none(),
+        controlled_context: MessageField::none(),
+        ..request
+    }
+}
+
 // An online query for about 5000 ids is the largest message a client sends here.
 const DEFAULT_MAX_MESSAGE_KB: usize = 64;
 // A knob that can be turned to unbounded is not a bound.
@@ -201,7 +212,7 @@ pub struct RendezvousServer {
     relay_servers0: Arc<RelayServers>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
-    ws_map: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    ws_map: Arc<Mutex<HashMap<SocketAddr, Arc<Mutex<Sink>>>>>,
 }
 
 enum LoopFailure {
@@ -627,7 +638,16 @@ impl RendezvousServer {
                     // B registered
                     if !rp.id.is_empty() {
                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
-                        let request_pk = self.update_addr(rp.id, addr).await;
+                        // Softics: Ueber einen Stream darf nur die Verbindung die Adresse
+                        // einer ID umhaengen, die sich zuvor per RegisterPk (uuid/pk) fuer
+                        // genau diese ID ausgewiesen hat. Sonst koennte jeder, der die IP
+                        // eines Peers teilt oder vortaeuscht, dessen Anfragen auf sich
+                        // ziehen. Unausgewiesen: nichts aendern, RegisterPk anfordern.
+                        let request_pk = if registered.as_deref() == Some(rp.id.as_str()) {
+                            self.update_addr(rp.id, addr).await
+                        } else {
+                            true
+                        };
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_register_peer_response(RegisterPeerResponse {
                             request_pk,
@@ -653,7 +673,7 @@ impl RendezvousServer {
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
                 }
-                Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                Some(rendezvous_message::Union::RequestRelay(rf)) => {
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!(
                             "Drop RequestRelay from {addr}: {err} (length {})",
@@ -667,8 +687,7 @@ impl RendezvousServer {
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
-                        rf.socket_addr = AddrMangle::encode(addr).into();
-                        msg_out.set_request_relay(rf);
+                        msg_out.set_request_relay(relay_request_for_peer(rf, addr));
                         let peer_addr = peer.read().await.socket_addr;
                         allow_err!(self.send_to_peer(msg_out, peer_addr).await);
                     }
@@ -745,11 +764,16 @@ impl RendezvousServer {
                             if ws {
                                 // for ws, we can only get addr when register_pk
                                 if let Some(sink) = sink.take() {
-                                    self.ws_map.lock().await.insert(try_into_v4(addr), sink);
+                                    self.ws_map
+                                        .lock()
+                                        .await
+                                        .insert(try_into_v4(addr), Arc::new(Mutex::new(sink)));
                                 }
-                                if res == register_pk_response::Result::OK {
-                                    *registered = Some(rk_id);
-                                }
+                            }
+                            if res == register_pk_response::Result::OK {
+                                // Diese Verbindung hat die ID per uuid/pk ausgewiesen; erst
+                                // danach darf sie deren Adresse per RegisterPeer aendern.
+                                *registered = Some(rk_id);
                             }
                             return true;
                         }
@@ -763,14 +787,16 @@ impl RendezvousServer {
                     }
                     log::trace!("KeyExchange their_pk: {:?}", hex::encode(&ex.keys[0]));
                     log::trace!("KeyExchange box: {:?}", hex::encode(&ex.keys[1]));
-                    let their_pk: [u8; 32] = ex.keys[0].to_vec().try_into().unwrap();
-                    let cryptobox: [u8; 48] = ex.keys[1].to_vec().try_into().unwrap();
-                    let symetric_key = get_symetric_key_from_msg(
-                        self.inner.secure_tcp_sk_b.0,
-                        their_pk,
-                        &cryptobox,
-                    );
-                    log::debug!("KeyExchange symetric key: {:?}", hex::encode(&symetric_key));
+                    // Laengen und Box kommen ungeprueft vom Netz: nie unwrap/panic, im
+                    // Release-Profil (panic = abort) beendet das sonst den ganzen Prozess.
+                    let Some(symetric_key) = get_symetric_key_from_msg(
+                        &self.inner.secure_tcp_sk_b.0,
+                        &ex.keys[0],
+                        &ex.keys[1],
+                    ) else {
+                        log::warn!("Handshake failed: invalid key exchange from {}", addr);
+                        return false;
+                    };
                     let key = secretbox::Key::from_slice(&symetric_key);
                     match key {
                         Some(key) => {
@@ -1198,34 +1224,60 @@ impl RendezvousServer {
     /// Stellt eine Nachricht einem registrierten Peer zu: ueber dessen WebSocket, falls er
     /// darueber registriert ist, sonst per UDP. Der Sink bleibt in der Map, damit der Peer
     /// weitere Anfragen und Heartbeats erhaelt.
+    ///
+    /// Der Map-Lock wird nur zum Nachschlagen gehalten, nicht waehrend des Sendens: ein
+    /// Peer, der nicht mehr liest, bremst sonst die Zustellung an alle anderen. Laeuft das
+    /// Senden in den Timeout, fliegt der Sink aus der Map; die Verbindung endet dann beim
+    /// naechsten Heartbeat.
     async fn send_to_peer(&mut self, msg: RendezvousMessage, addr: SocketAddr) -> ResultType<()> {
-        let mut map = self.ws_map.lock().await;
-        if let Some(sink) = map.get_mut(&try_into_v4(addr)) {
-            if timeout(STREAM_SEND_TIMEOUT_MS, sink.send(&msg)).await.is_err() {
+        let key = try_into_v4(addr);
+        let sink = self.ws_map.lock().await.get(&key).cloned();
+        if let Some(sink) = sink {
+            let sent = timeout(STREAM_SEND_TIMEOUT_MS, async {
+                sink.lock().await.send(&msg).await
+            })
+            .await;
+            if sent.is_err() {
                 log::warn!("Timeout sending to websocket peer {}", addr);
+                self.remove_ws_sink(key, &sink).await;
             }
         } else {
-            drop(map);
             self.tx.send(Data::Msg(msg.into(), addr))?;
         }
         Ok(())
     }
 
+    /// Entfernt den Sink nur, wenn unter dem Schluessel noch genau dieser liegt.
+    async fn remove_ws_sink(&self, key: SocketAddr, sink: &Arc<Mutex<Sink>>) {
+        let mut map = self.ws_map.lock().await;
+        if map.get(&key).map_or(false, |cur| Arc::ptr_eq(cur, sink)) {
+            map.remove(&key);
+        }
+    }
+
     /// Sendet dem ueber WebSocket registrierten Peer einen leeren Frame als Heartbeat.
     /// false, wenn der Sink fehlt oder das Senden scheitert.
     async fn send_stream_heartbeat(&self, addr: SocketAddr) -> bool {
-        let mut map = self.ws_map.lock().await;
-        match map.get_mut(&try_into_v4(addr)) {
-            Some(Sink::Wss(s)) => matches!(
-                timeout(
-                    STREAM_SEND_TIMEOUT_MS,
-                    s.sink.send(tungstenite::Message::Binary(Bytes::new()))
-                )
-                .await,
-                Ok(Ok(_))
-            ),
-            _ => false,
+        let key = try_into_v4(addr);
+        let Some(sink) = self.ws_map.lock().await.get(&key).cloned() else {
+            return false;
+        };
+        let sent = timeout(STREAM_SEND_TIMEOUT_MS, async {
+            match &mut *sink.lock().await {
+                Sink::Wss(s) => s
+                    .sink
+                    .send(tungstenite::Message::Binary(Bytes::new()))
+                    .await
+                    .is_ok(),
+                _ => false,
+            }
+        })
+        .await;
+        let ok = matches!(sent, Ok(true));
+        if !ok {
+            self.remove_ws_sink(key, &sink).await;
         }
+        ok
     }
 
     /// Heartbeat-Antwort eines Stream-Peers: haelt ihn online, solange diese Verbindung
@@ -1565,22 +1617,19 @@ impl RendezvousServer {
         let mut sink;
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+            let trust_forwarded = crate::common::trust_forwarded_headers(addr.ip());
             let callback = |req: &Request, response: Response| {
                 let headers = req.headers();
-                // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-                // client IP is preserved when the WebSocket port runs behind a
-                // reverse proxy (WSS). They are NOT validated: anyone who can reach
-                // this port directly can spoof an arbitrary IP, bypassing IP-based
-                // rate limiting / blocking and corrupting logged IPs. Do not expose
-                // the WebSocket port directly to untrusted networks; only the
-                // reverse proxy, which overwrites these headers, should be able to
-                // connect to it.
+                // Softics: X-Real-IP / X-Forwarded-For werden nur uebernommen, wenn die direkte
+                // Gegenstelle Loopback oder privat ist (Reverse-Proxy im selben Netz). Sonst
+                // koennte jeder, der den Port direkt erreicht, eine beliebige IP vortaeuschen
+                // (Rate-Limits, IP-Blocker, Logs). Siehe TRUST_FORWARDED_HEADERS.
                 // https://github.com/rustdesk/rustdesk-server/issues/634
                 let real_ip = headers
                     .get("X-Real-IP")
                     .or_else(|| headers.get("X-Forwarded-For"))
                     .and_then(|header_value| header_value.to_str().ok());
-                if let Some(ip) = real_ip {
+                if let Some(ip) = real_ip.filter(|_| trust_forwarded) {
                     if let Ok(ip) = ip.parse() {
                         addr = SocketAddr::new(ip, addr.port());
                     }
@@ -1651,6 +1700,7 @@ impl RendezvousServer {
             if !key.is_empty() {
                 self.key_exchange_phase1(addr, &mut sink).await;
             }
+            let mut registered: Option<String> = None;
             while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
                 // log::debug!("receive tcp data from {:?} {:?}", addr, bytes);
                 if let Some(Sink::Tss(s)) = sink.as_mut() {
@@ -1661,7 +1711,7 @@ impl RendezvousServer {
                         }
                     }
                 }
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, &mut None).await {
+                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws, &mut registered).await {
                     break;
                 }
             }
@@ -1877,22 +1927,15 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
 }
 
 fn get_symetric_key_from_msg(
-    our_sk_b: [u8; 32],
-    their_pk_b: [u8; 32],
-    sealed_value: &[u8; 48],
-) -> [u8; 32] {
-    let their_pk_b = box_::PublicKey(their_pk_b);
+    our_sk_b: &[u8; 32],
+    their_pk_b: &[u8],
+    sealed_value: &[u8],
+) -> Option<[u8; 32]> {
+    let their_pk_b = box_::PublicKey::from_slice(their_pk_b)?;
     let nonce = box_::Nonce([0u8; box_::NONCEBYTES]);
-    let sk = box_::SecretKey(our_sk_b);
-    let key = box_::open(sealed_value, &nonce, &their_pk_b, &sk);
-    match key {
-        Ok(key) => {
-            let mut key_array = [0u8; 32];
-            key_array.copy_from_slice(&key);
-            key_array
-        }
-        Err(e) => panic!("Error while opening the seal key{:?}", e),
-    }
+    let sk = box_::SecretKey(*our_sk_b);
+    let key = box_::open(sealed_value, &nonce, &their_pk_b, &sk).ok()?;
+    key.as_slice().try_into().ok()
 }
 
 #[cfg(test)]
@@ -1918,6 +1961,49 @@ mod tests {
         });
         let len = msg.write_to_bytes().unwrap().len();
         assert!(len <= DEFAULT_MAX_MESSAGE_KB << 10, "{len}");
+    }
+
+    #[test]
+    fn forwarded_relay_request_omits_token_permissions_and_audit_context() {
+        const KEYBOARD_ENABLED: u64 = 2;
+        let addr = (Ipv4Addr::LOCALHOST, 12345).into();
+        let mut request = RequestRelay::new();
+        request.uuid = "relay-session".into();
+        request.token = "test-token".into();
+        let policy = request.control_permissions.mut_or_insert_default();
+        policy.permissions = KEYBOARD_ENABLED;
+        let context = request.controlled_context.mut_or_insert_default();
+        context.conn_audit_ref = "audit-ref".into();
+
+        let forwarded = relay_request_for_peer(request, addr);
+        assert!(forwarded.token.is_empty());
+        assert!(forwarded.control_permissions.is_none());
+        assert!(forwarded.controlled_context.is_none());
+        assert_eq!(forwarded.uuid, "relay-session");
+        assert_eq!(AddrMangle::decode(&forwarded.socket_addr), addr);
+    }
+
+    #[test]
+    fn malformed_key_exchange_is_rejected_without_panic() {
+        let (server_pk, server_sk) = box_::gen_keypair();
+        let (client_pk, client_sk) = box_::gen_keypair();
+        let nonce = box_::Nonce([0u8; box_::NONCEBYTES]);
+        let key = [7u8; 32];
+        let sealed = box_::seal(&key, &nonce, &server_pk, &client_sk);
+        assert_eq!(
+            get_symetric_key_from_msg(&server_sk.0, &client_pk.0, &sealed),
+            Some(key)
+        );
+        // falsche Laengen
+        assert!(get_symetric_key_from_msg(&server_sk.0, &[], &sealed).is_none());
+        assert!(get_symetric_key_from_msg(&server_sk.0, &[1u8; 31], &sealed).is_none());
+        assert!(get_symetric_key_from_msg(&server_sk.0, &client_pk.0, &[]).is_none());
+        assert!(get_symetric_key_from_msg(&server_sk.0, &client_pk.0, &[0u8; 47]).is_none());
+        // richtige Laenge, ungueltige Box
+        assert!(get_symetric_key_from_msg(&server_sk.0, &client_pk.0, &[0u8; 48]).is_none());
+        // gueltige Box, aber kein 32-Byte-Schluessel darin
+        let short = box_::seal(&[7u8; 16], &nonce, &server_pk, &client_sk);
+        assert!(get_symetric_key_from_msg(&server_sk.0, &client_pk.0, &short).is_none());
     }
 
     #[test]
